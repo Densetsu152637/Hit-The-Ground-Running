@@ -5,6 +5,7 @@ A Claude Code mod that keeps long, agent-heavy sessions inside the plan's usage 
 - **Usage push.** The plan's 5-hour and weekly readings (pushed by the engine as `session.measure`) are compared with tiers. Each time a tier is crossed the model gets one short hidden note, so it knows how much room is left without being asked.
 - **Spawn gate.** Near a limit the mod refuses new subagents. Running agents finish and `SendMessage` to them still works. It matches the agent-pool usage gate of the workflow this mod was written for. Once a window is used up and the session runs on usage credits, the gate stays open. `/htgr-gate` switches it off, or suspends it until the 5-hour reset, for the session and the sessions it starts, or for all sessions with `all`.
 - **Auto-pause.** At 90% of the 5-hour limit, every session with a running turn stops and schedules its resume for the 5-hour reset, as `/htgr-pause` would.
+- **End-of-week cleanup.** When weekly usage closes the gate, each working session is asked once to prune itself before the weekly limit stops it. See [End-of-week cleanup](#end-of-week-cleanup).
 - **Auto-resume.** When a rate-limit stop is a real plan cap, the mod waits for the reset and then sends a clearly labeled resume prompt.
 - **Compaction before resume.** If more than 25% of the context window is in use when the limits have reset, the session is compacted first, with instructions that keep the plan, decisions, subagent assignments, commits and the exact next step.
 - **Instructions loader.** Every session start, clear, compaction, resume or fork hands the model your `~/.claude/CLAUDE.md` again (imports expanded), so your instructions hold for the whole session; with `workflowDir` set it adds that workflow's root instructions and what to read before acting. See [Instructions loader](#instructions-loader).
@@ -39,6 +40,12 @@ A session's switch and its parent link are dropped when it ends; `all` stays unt
 While the gate is closed the mod answers `{ deny }` to the `Agent` tool and to `agent.spawn` (workflow agents and teammates included). A resumed agent is not a new one and passes. The hooks fail open, as Claude Code hooks do, except that each carries a `.catch` that refuses only while the gate is closed, so a failed check never blocks spawning when usage is low.
 
 The status line shows a compact reading after the mod's name: `🟢 Gate open  ·  5h ▰▰▰▱▱ 62%  ·  wk ▰▰▱▱▱ 41%  ·  ⏰ Resume 06:03 (in 2h14m)`. A window at its warn tier gets ⚠; a closed gate shows 🔴 Gate closed; usage credits show 💳 Gate open (credits); a switched-off gate shows ⚪ Gate off; a suspended one ⏸ Gate suspended until HH:MM.
+
+## End-of-week cleanup
+
+When the weekly window reaches its gate tier (95%) and that closes the gate, the session is asked, once per weekly period, to prune itself before the limit stops it: finish or checkpoint the current step, spawn no new subagents, commit (and push where its instructions say), stop the processes it started, close out finished tasks and scratch files, and leave a short handoff with the exact next step, then stop unless you say otherwise. A running turn gets this as a note; an idle session that has done work gets it as a labeled prompt, so it acts on it. A session with no prompts yet, or one halted waiting for a resume, gets the note alone and no turn is started. A toast says so.
+
+It is sent only when usage closes the gate: not while the gate is switched off (its own switch, a parent's or `all`), not when `/htgr-gate on` closes it later, not on usage credits, and never for the 5-hour gate. A session only sees readings from its own responses, so a session idle for the whole crossing is not asked. `weeklyCleanup: off` turns it off.
 
 ## Auto-resume
 

@@ -48,9 +48,11 @@ test('tiers: the weekly window warns at 90% and gates at 95%', async ($, on) => 
   expect(notes(r)).toHaveLength(1)
   expect(notes(r)[0]).toContain('weekly usage 90%')
   await measure($, r, [five(10, reset5), week(95, resetWk)])
-  expect(notes(r)).toHaveLength(2)
+  // The gate note, then the end-of-week cleanup (cleanup.test.ts).
+  expect(notes(r)).toHaveLength(3)
   expect(notes(r)[1]).toContain('weekly usage 95%')
   expect(notes(r)[1]).toContain('gate closed')
+  expect(notes(r)[2]).toContain('end-of-week cleanup')
 })
 
 test('tiers: when the window resets the gate reopens with one note, and a new period can warn again', async ($, on) => {
@@ -92,7 +94,7 @@ test('tiers: tier state survives a reload of the session start, so a note is not
 test('credits: a used-up window reopens the gate with one note, a toast and a status, until it resets', async ($, on) => {
   const r = await rig($, on)
   await measure($, r, [five(10, reset5), week(96, resetWk)])
-  expect(notes(r).at(-1)).toContain('gate closed')
+  expect(notes(r).some(n => n.includes('gate closed'))).toBe(true)
   await measure($, r, [five(10, reset5), week(100, resetWk)])
   await measure($, r, [five(30, reset5), week(100, resetWk)])
   const credit = notes(r).filter(t => t.includes('usage credits'))

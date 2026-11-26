@@ -19,6 +19,14 @@ const COMPACT_INSTRUCTIONS = [
   'decisions made and why; active and queued subagent assignments with their agent IDs and what each was asked to do;',
   'files changed and commit SHAs; and the exact next step to take when work resumes.',
 ].join(' ')
+/** The end-of-week cleanup, once per weekly period when the weekly window reaches its gate tier. */
+const cleanupText = (when: string, percent: string): string =>
+  `${TAG} Weekly usage ${percent}${when}: end-of-week cleanup. The weekly limit is close, so prune this session before ` +
+  'it stops: finish or checkpoint the current step instead of starting new work; let running subagents finish and spawn ' +
+  'no new ones; commit finished work (and push it where your instructions say to); stop the processes you started; close ' +
+  'out finished tasks and remove scratch files; and leave a short handoff (state, open items, the exact next step) so ' +
+  'the work can resume after the weekly reset. Then stop, unless the user asks otherwise.'
+
 const GATE_DENY =
   `${TAG} Agent-pool usage gate is closed: spawn no new subagents; let running ones finish, or wait for the reset. Messaging a running agent (SendMessage) is still allowed.`
 
@@ -128,7 +136,7 @@ const freshState = () => ({
 
 let s = freshState()
 
-const cfg = { ownsFiveHour: false, resumesWeekly: true, autoPauseAt: null as number | null, workflowDir: '', userInstructions: true }
+const cfg = { ownsFiveHour: false, resumesWeekly: true, weeklyCleanup: true, autoPauseAt: null as number | null, workflowDir: '', userInstructions: true }
 
 const resumeKey = () => `resume:${s.sid}`
 const tiersKey = () => `tiers:${s.sid}`
@@ -260,6 +268,7 @@ const evaluate = async ($: EngineInterface, readings: readonly SessionRateLimit[
   s.off = off
   const notes: string[] = []
   let gateNoted = false
+  let cleanup = ''
   for (const x of eff) {
     const t = s.tiers[x.kind] ?? (s.tiers[x.kind] = { resets: 0, level: 0 })
     if (x.isExpired) t.level = 0
@@ -275,6 +284,8 @@ const evaluate = async ($: EngineInterface, readings: readonly SessionRateLimit[
       // On credits the gate does not close; the credits note below says so instead.
       if (isCredits) continue
       gateNoted = true
+      // Only usage closing the gate asks for the cleanup: not with the gate switched off, nor `/htgr-gate on` later.
+      if (x.kind === 'seven_day' && cfg.weeklyCleanup && !off) cleanup = cleanupText(when, pct(x.percent))
       notes.push(off
         ? `${TAG} ${LABEL[x.kind]} usage ${pct(x.percent)}${when}. The agent-pool gate is switched off by the user${SOURCE_TEXT[off.source]} ${offText(off, now)}: subagents may still be spawned; keep them to what the task needs.`
         : `${TAG} ${LABEL[x.kind]} usage ${pct(x.percent)}${when}. Agent-pool gate closed: spawn no new subagents; let running ones finish.`)
@@ -314,6 +325,7 @@ const evaluate = async ($: EngineInterface, readings: readonly SessionRateLimit[
   }
   for (const text of notes) await note($, text)
   if (toastText) toast($, toastText)
+  if (cleanup) await askCleanup($, cleanup)
 
   s.reopenTimer?.cancel()
   s.reopenTimer = null
@@ -330,6 +342,24 @@ const evaluate = async ($: EngineInterface, readings: readonly SessionRateLimit[
   await persistTiers($)
   setStatus($, now)
   await autoPause($, eff, now)
+}
+
+/**
+ * Hands the session its end-of-week cleanup: a note the running turn reads, or, when the session is idle after doing
+ * work, a labeled prompt so the cleanup still happens before the weekly limit stops it. A session with no prompts yet
+ * has nothing to prune, and one waiting on a resume is halted: those get the note alone, and no turn is started.
+ */
+const askCleanup = async ($: EngineInterface, text: string) => {
+  toast($, 'Weekly limit close: end-of-week cleanup asked (Hit The Ground Running).', 10_000)
+  let hasWork = false
+  if (!s.mainTurn && !s.resume) {
+    try { hasWork = (await $.session.turns()) > 0 } catch { /* unknown: do not start a turn */ }
+  }
+  if (!hasWork) {
+    await note($, text)
+    return
+  }
+  try { await $.prompt.submit({ text }) } catch { await note($, text) }
 }
 
 const recheck = async ($: EngineInterface) => {
@@ -561,6 +591,7 @@ export const register: Register = (on, options) => {
   s = freshState()
   cfg.ownsFiveHour = options.fiveHourResume === 'mod'
   cfg.resumesWeekly = options.weeklyResume !== 'off'
+  cfg.weeklyCleanup = options.weeklyCleanup !== 'off'
   const pauseAt = Number(options.autoPause)
   cfg.autoPauseAt = Number.isFinite(pauseAt) && pauseAt > 0 ? pauseAt : null
   cfg.workflowDir = String(options.workflowDir ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
@@ -769,7 +800,7 @@ export const register: Register = (on, options) => {
     else lines.push(`resume    left to the native auto-continue (~${fmtClock(r.resetsAt, now)}); no compaction in native mode`)
     const parent = await $.store.get(parentKey())
     if (typeof parent === 'string') lines.push(`parent    ${parent} (its gate switch applies here unless this session sets its own)`)
-    lines.push(`options   fiveHourResume=${cfg.ownsFiveHour ? 'mod' : 'native'} weeklyResume=${cfg.resumesWeekly ? 'on' : 'off'} autoPause=${cfg.autoPauseAt ?? 'off'}`)
+    lines.push(`options   fiveHourResume=${cfg.ownsFiveHour ? 'mod' : 'native'} weeklyResume=${cfg.resumesWeekly ? 'on' : 'off'} weeklyCleanup=${cfg.weeklyCleanup ? 'on' : 'off'} autoPause=${cfg.autoPauseAt ?? 'off'}`)
     return { text: lines.join('\n') }
   })
 
