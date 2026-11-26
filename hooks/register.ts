@@ -57,12 +57,36 @@ type Tier = { resets: number; level: number }
  */
 type GateOff = { until: number | null; at: number; auto?: boolean }
 
+/** A session's explicit `/htgr-gate on` over a switch it would otherwise take from a parent session or `all`. */
+type GateOn = { on: true; at: number }
+
+/** Where the switch in effect comes from: this session, a session that started it (or one above), or every session. */
+type Source = 'own' | 'parent' | 'all'
+type Switch = GateOff & { source: Source }
+
 /** Keys of the switch shared by every session before it became per-session: removed on start. */
 const LEGACY_GATE_KEYS = ['gate-off', 'gate-auto-skip']
+/** The switch for every session (`/htgr-gate off all`); a session's own switch and its parents' come first. */
+const GLOBAL_GATE_KEY = 'gate-off:all'
+/** How far up the chain of parent sessions a switch is looked for. */
+const MAX_PARENT_DEPTH = 8
+/** Appended to a session brief so the session it starts knows its parent; read back by that session's mod. */
+const PARENT_MARK = `${TAG} parent session:`
+const PARENT_RE = /\[Hit The Ground Running\] parent session: ([A-Za-z0-9_-]{1,128})/
+/** The tools that start a session from this one, and the argument that carries the brief. */
+const SESSION_STARTERS: Record<string, string> = {
+  mcp__ccd_session__start_session: 'prompt',
+  mcp__ccd_session__hand_off_to_session: 'remaining_plan',
+}
 
 const isGateOff = (v: unknown): v is GateOff => {
   const g = v as GateOff | null
   return typeof g === 'object' && g !== null && typeof g.at === 'number' && (g.until === null || typeof g.until === 'number')
+}
+
+const isGateOn = (v: unknown): v is GateOn => {
+  const g = v as GateOn | null
+  return typeof g === 'object' && g !== null && g.on === true && typeof g.at === 'number'
 }
 
 // Machine origins of a prompt: everything else (composer, bridge, sdk, unclassified, channel) may be the person.
@@ -86,7 +110,7 @@ const freshState = () => ({
   /** A window is used up, so the session runs on usage credits and the gate stays open. */
   credits: false,
   /** The gate is switched off by the person (`/htgr-gate`); the readings and notes go on. */
-  off: null as GateOff | null,
+  off: null as Switch | null,
   offTimer: null as Timer | null,
   tiers: {} as Partial<Record<Kind, Tier>>,
   eff: [] as Effective[],
@@ -111,6 +135,8 @@ const tiersKey = () => `tiers:${s.sid}`
 const gateOffKey = () => `gate-off:${s.sid}`
 /** The 5-hour reset of a period in which the person switched an automatic suspension back on: none again then. */
 const autoSkipKey = () => `gate-auto-skip:${s.sid}`
+/** The session that started this one, when its brief carried the parent mark. */
+const parentKey = (sid = s.sid) => `parent:${sid}`
 
 const toast = ($: EngineInterface, text: string, timeoutMs = 8000) => {
   try { $.ui.toast(text, { timeoutMs }) } catch { /* a surface without toasts */ }
@@ -128,16 +154,56 @@ const gateText = (windows: readonly Effective[], now: number): string =>
 const offText = (off: GateOff, now: number): string =>
   off.until === null ? 'until switched back on' : `until ${fmtClock(off.until, now)}`
 
-/** This session's switch as stored; an until-reset switch that has lapsed is removed and reads as on. */
-const gateOff = async ($: EngineInterface, now: number): Promise<GateOff | null> => {
-  s.sid ||= await $.session.id()
-  const saved = await $.store.get(gateOffKey())
+const SOURCE_TEXT: Record<Source, string> = { own: '', parent: ' (from a parent session)', all: ' (all sessions)' }
+const SOURCE_SHORT: Record<Source, string> = { own: '', parent: ' (inherited)', all: ' (all)' }
+
+/** A stored off switch still in force: an until-reset switch that has lapsed is removed (when `own`) and reads as none. */
+const liveOff = async ($: EngineInterface, key: string, now: number, own: boolean): Promise<GateOff | null> => {
+  const saved = await $.store.get(key)
   if (!isGateOff(saved)) return null
   if (saved.until !== null && saved.until <= now) {
-    await $.store.delete(gateOffKey())
+    if (own) await $.store.delete(key)
     return null
   }
   return saved
+}
+
+/** The chain of sessions above this one, nearest first, as the parent marks recorded it. */
+const parents = async ($: EngineInterface): Promise<string[]> => {
+  const chain: string[] = []
+  let sid = s.sid
+  for (let i = 0; i < MAX_PARENT_DEPTH; i++) {
+    const up = await $.store.get(parentKey(sid))
+    if (typeof up !== 'string' || up === s.sid || chain.includes(up)) break
+    chain.push(up)
+    sid = up
+  }
+  return chain
+}
+
+/**
+ * The switch this session takes from above, ignoring its own: the nearest parent session's (a switch flows down to the
+ * sessions a session starts, never up), else the one for all sessions. A parent's explicit `/htgr-gate on` stops the
+ * search there; a parent's automatic suspension is its own and is not inherited.
+ */
+const inheritedOff = async ($: EngineInterface, now: number): Promise<Switch | null> => {
+  for (const sid of await parents($)) {
+    const key = `gate-off:${sid}`
+    if (isGateOn(await $.store.get(key))) return null
+    const up = await liveOff($, key, now, false)
+    if (up && !up.auto) return { until: up.until, at: up.at, source: 'parent' }
+  }
+  const all = await liveOff($, GLOBAL_GATE_KEY, now, true)
+  return all ? { ...all, source: 'all' } : null
+}
+
+/** The switch in effect for this session: its own (an explicit `on` included), else the one it inherits. */
+const gateOff = async ($: EngineInterface, now: number): Promise<Switch | null> => {
+  s.sid ||= await $.session.id()
+  if (isGateOn(await $.store.get(gateOffKey()))) return null
+  const own = await liveOff($, gateOffKey(), now, true)
+  if (own) return { ...own, source: 'own' }
+  return inheritedOff($, now)
 }
 
 // ---- status line -------------------------------------------------------------------------------------------------
@@ -147,7 +213,7 @@ const setStatus = ($: EngineInterface, now: number) => {
     // Plain text is all a status line takes: block meters and colored dots stand in for a drawing.
     const credits = s.credits ? ' (credits)' : ''
     const parts = [
-      s.off ? (s.off.until === null ? `⚪ Gate off${credits}` : `⏸ Gate suspended until ${fmtClock(s.off.until, now)}${credits}`)
+      s.off ? (s.off.until === null ? `⚪ Gate off${SOURCE_SHORT[s.off.source]}${credits}` : `⏸ Gate suspended until ${fmtClock(s.off.until, now)}${SOURCE_SHORT[s.off.source]}${credits}`)
         : s.credits ? '💳 Gate open (credits)'
         : s.gated ? '🔴 Gate closed' : '🟢 Gate open',
     ]
@@ -185,8 +251,8 @@ const evaluate = async ($: EngineInterface, readings: readonly SessionRateLimit[
   if (isCredits && off === null && five?.resetsAt !== undefined) {
     const skip = await $.store.get(autoSkipKey())
     if (typeof skip !== 'number' || Math.abs(skip - five.resetsAt) > PERIOD_SLACK_MS) {
-      off = { until: five.resetsAt, at: now, auto: true }
-      await $.store.set(gateOffKey(), off)
+      off = { until: five.resetsAt, at: now, auto: true, source: 'own' }
+      await $.store.set(gateOffKey(), { until: off.until, at: off.at, auto: true })
       isAutoSuspended = true
     }
   }
@@ -210,7 +276,7 @@ const evaluate = async ($: EngineInterface, readings: readonly SessionRateLimit[
       if (isCredits) continue
       gateNoted = true
       notes.push(off
-        ? `${TAG} ${LABEL[x.kind]} usage ${pct(x.percent)}${when}. The agent-pool gate is switched off by the user ${offText(off, now)}: subagents may still be spawned; keep them to what the task needs.`
+        ? `${TAG} ${LABEL[x.kind]} usage ${pct(x.percent)}${when}. The agent-pool gate is switched off by the user${SOURCE_TEXT[off.source]} ${offText(off, now)}: subagents may still be spawned; keep them to what the task needs.`
         : `${TAG} ${LABEL[x.kind]} usage ${pct(x.percent)}${when}. Agent-pool gate closed: spawn no new subagents; let running ones finish.`)
     } else {
       notes.push(`${TAG} ${LABEL[x.kind]} usage ${pct(x.percent)}${when}. Approaching the agent-pool gate at ${GATE[x.kind]}%: keep new subagent spawns to what the task needs.`)
@@ -239,7 +305,7 @@ const evaluate = async ($: EngineInterface, readings: readonly SessionRateLimit[
   } else if (off && s.gated) {
     s.gated = false
     toastText = `Agent-pool gate switched off ${offText(off, now)}.`
-    notes.push(`${TAG} The user switched the agent-pool gate off ${offText(off, now)}${closing.length > 0 ? ` (${gateText(closing, now)})` : ''}: subagents may be spawned again; keep them to what the task needs.`)
+    notes.push(`${TAG} The user switched the agent-pool gate off${SOURCE_TEXT[off.source]} ${offText(off, now)}${closing.length > 0 ? ` (${gateText(closing, now)})` : ''}: subagents may be spawned again; keep them to what the task needs.`)
   } else if (!isGated && (s.gated || wasCredits)) {
     s.gated = false
     const readingsText = eff.map(x => `${LABEL[x.kind]} ${pct(x.percent)}`).join(', ')
@@ -519,8 +585,8 @@ export const register: Register = (on, options) => {
       })
       await $.command.register({
         name: 'htgr-gate',
-        description: "Switch this session's agent-pool gate on or off, or suspend it until the next 5-hour reset; no argument toggles it (Hit The Ground Running)",
-        argumentHint: '[on | off | suspend]',
+        description: "Switch the agent-pool gate on or off, or suspend it until the next 5-hour reset, for this session and the sessions it starts, or with all for every session; no argument toggles it (Hit The Ground Running)",
+        argumentHint: '[on | off | suspend] [all]',
         immediate: true,
       })
       await $.command.register({
@@ -562,9 +628,10 @@ export const register: Register = (on, options) => {
         // A cleared conversation has nothing to resume; any other end may be resumed later, so its schedule stays stored.
         if (e.reason === 'clear') await $.store.delete(resumeKey())
         await $.store.delete(tiersKey())
-        // The gate switch belongs to this session alone and ends with it.
+        // The gate switch belongs to this session (and the sessions it started) and ends with it.
         await $.store.delete(gateOffKey())
         await $.store.delete(autoSkipKey())
+        await $.store.delete(parentKey())
       }
       stopTimers()
       s.reopenTimer?.cancel()
@@ -602,6 +669,21 @@ export const register: Register = (on, options) => {
     if (closed) return { deny: closed }
     return next(e)
   }).catch(($, e, next) => (!next.called && s.gated && !e.resume ? { deny: GATE_DENY } : next(e)))
+
+  // Parent links: a session started from this one gets a mark naming this session at the end of its brief, so its own
+  // mod can take this session's gate switch. Nothing else is changed; a failure leaves the brief as it was.
+  for (const [tool, field] of Object.entries(SESSION_STARTERS)) {
+    on('tool.call', { tool }, async ($, e, next) => {
+      try {
+        const brief = (e as unknown as Record<string, unknown>)[field]
+        if (typeof brief === 'string' && brief.length > 0 && !PARENT_RE.test(brief)) {
+          s.sid ||= await $.session.id()
+          return next({ ...e, [field]: `${brief}\n\n${PARENT_MARK} ${s.sid}` } as typeof e)
+        }
+      } catch { /* pass the call on unchanged */ }
+      return next(e)
+    })
+  }
 
   // Halt detection: a rate_limit stop is a plan cap only when a window reads at its gate tier with a reset still ahead
   // (the last reading before a cap is often below 100%; a transient 429 below the gate is ignored).
@@ -641,6 +723,16 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     try {
       const kind = e.origin.kind
+      // The opening brief of a session started from another carries the parent mark: link once, from the first prompt.
+      const mark = e.command === undefined ? PARENT_RE.exec(e.text) : null
+      if (mark) {
+        s.sid ||= await $.session.id()
+        const isOpening = (await $.session.turns()) <= 1
+        if (isOpening && mark[1] !== s.sid && (await $.store.get(parentKey())) === undefined) {
+          await $.store.set(parentKey(), mark[1])
+          await recheck($)
+        }
+      }
       const isMine = e.command !== undefined && e.command.name.startsWith('htgr')
       const isPerson = !e.isMeta && !MACHINE_ORIGINS.has(kind) && !isMine
       if (isPerson && s.resume) {
@@ -668,44 +760,58 @@ export const register: Register = (on, options) => {
     }
     const off = await gateOff($, now)
     const onCredits = s.credits ? ' (a window is used up, running on usage credits)' : ''
-    lines.push(`gate      ${off ? `${off.until === null ? 'OFF' : off.auto ? 'SUSPENDED automatically' : 'SUSPENDED'} ${offText(off, now)}${onCredits}: spawns are not gated; /htgr-gate on switches it back`
+    lines.push(`gate      ${off ? `${off.until === null ? 'OFF' : off.auto ? 'SUSPENDED automatically' : 'SUSPENDED'}${SOURCE_TEXT[off.source]} ${offText(off, now)}${onCredits}: spawns are not gated; /htgr-gate on switches it back`
       : s.credits ? 'open: a window is used up, running on usage credits'
       : s.gated ? 'CLOSED: no new subagents' : 'open'}`)
     const r = s.resume
     if (!r) lines.push('resume    none pending')
     else if (r.owner === 'mod') lines.push(`resume    ${fmtClock(r.fireAt, now)} (in ${fmtDuration(r.fireAt - now)}), ${r.reason}, re-arms ${r.attempts}/${MAX_REARMS}; /htgr-cancel stops it`)
     else lines.push(`resume    left to the native auto-continue (~${fmtClock(r.resetsAt, now)}); no compaction in native mode`)
+    const parent = await $.store.get(parentKey())
+    if (typeof parent === 'string') lines.push(`parent    ${parent} (its gate switch applies here unless this session sets its own)`)
     lines.push(`options   fiveHourResume=${cfg.ownsFiveHour ? 'mod' : 'native'} weeklyResume=${cfg.resumesWeekly ? 'on' : 'off'} autoPause=${cfg.autoPauseAt ?? 'off'}`)
     return { text: lines.join('\n') }
   })
 
   on('command.run', { command: 'htgr-gate' }, async ($, e) => {
     const now = await $.clock.now()
-    const arg = e.args.trim().toLowerCase()
-    const current = await gateOff($, now)
-    const want = arg === '' ? (current ? 'on' : 'off') : arg
+    const words = e.args.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    const isAll = words.includes('all')
+    const rest = words.filter(w => w !== 'all')
+    if (rest.length > 1) return { text: `"${e.args.trim()}" is not a gate setting: use on, off or suspend, optionally with all` }
+    const scope = isAll ? '(all sessions)' : '(this session and the sessions it starts)'
+    const current = isAll ? await liveOff($, GLOBAL_GATE_KEY, now, true) : await gateOff($, now)
+    const want = rest[0] ?? (current ? 'on' : 'off')
     if (want === 'on') {
-      if (!current) return { text: 'The agent-pool gate is already on.' }
-      // Switching an automatic suspension back on holds for the rest of its period, so it is not set again at once.
-      if (current.auto && current.until !== null) await $.store.set(autoSkipKey(), current.until)
-      await $.store.delete(gateOffKey())
+      if (!current) return { text: isAll ? 'No switch for all sessions is set.' : 'The agent-pool gate is already on.' }
+      if (isAll) await $.store.delete(GLOBAL_GATE_KEY)
+      else {
+        // Switching an automatic suspension back on holds for the rest of its period, so it is not set again at once.
+        if (current.source === 'own' && current.auto && current.until !== null) await $.store.set(autoSkipKey(), current.until)
+        await $.store.delete(gateOffKey())
+        // A switch from a parent session or for all sessions still applies here unless this session says on.
+        if (await inheritedOff($, now)) await $.store.set(gateOffKey(), { on: true, at: now } satisfies GateOn)
+      }
       s.off = null
       // Re-read at once: a window already at its gate tier closes the gate now, with its note.
       await recheck($)
-      return { text: `Agent-pool gate switched on${s.gated ? ' and closed: no new subagents until the window resets' : ''}.` }
+      const kept = isAll ? ' Sessions with their own switch, or one from a parent session, keep it.' : ''
+      return { text: `Agent-pool gate switched on${s.gated ? ' and closed: no new subagents until the window resets' : ''} ${scope}.${kept}` }
     }
     let until: number | null
     if (want === 'off') until = null
     else if (want === 'suspend') {
       const five = effective((await $.session.usage()).rateLimits, now).find(x => x.kind === 'five_hour' && x.resetsAt !== undefined && x.resetsAt > now)
-      if (!five?.resetsAt) return { text: 'No upcoming 5-hour reset is known yet. Use /htgr-gate off, and /htgr-gate on later.' }
+      if (!five?.resetsAt) return { text: `No upcoming 5-hour reset is known yet. Use /htgr-gate off${isAll ? ' all' : ''}, and /htgr-gate on${isAll ? ' all' : ''} later.` }
       until = five.resetsAt
-    } else return { text: `"${e.args.trim()}" is not a gate setting: use on, off or suspend` }
+    } else return { text: `"${e.args.trim()}" is not a gate setting: use on, off or suspend, optionally with all` }
     const off: GateOff = { until, at: now }
-    await $.store.set(gateOffKey(), off)
+    await $.store.set(isAll ? GLOBAL_GATE_KEY : gateOffKey(), off)
     await recheck($)
-    if (until === null) return { text: `Agent-pool gate switched off ${offText(off, now)} (this session only): new subagents are not gated; /htgr-gate on switches it back.` }
-    return { text: `Agent-pool gate suspended ${offText(off, now)}, the 5-hour reset (this session only): new subagents are not gated; it switches back on by itself then, or with /htgr-gate on.` }
+    const back = `/htgr-gate on${isAll ? ' all' : ''}`
+    const own = isAll ? ' A session with its own /htgr-gate on keeps its gate.' : ''
+    if (until === null) return { text: `Agent-pool gate switched off ${offText(off, now)} ${scope}: new subagents are not gated; ${back} switches it back.${own}` }
+    return { text: `Agent-pool gate suspended ${offText(off, now)} (the 5-hour reset) ${scope}: new subagents are not gated; it switches back on by itself then, or with ${back}.${own}` }
   })
 
   on('command.run', { command: 'htgr-cancel' }, async $ => {

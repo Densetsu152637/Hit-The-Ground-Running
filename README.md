@@ -3,7 +3,7 @@
 A Claude Code mod that keeps long, agent-heavy sessions inside the plan's usage limits and gets them going again after a cap resets.
 
 - **Usage push.** The plan's 5-hour and weekly readings (pushed by the engine as `session.measure`) are compared with tiers. Each time a tier is crossed the model gets one short hidden note, so it knows how much room is left without being asked.
-- **Spawn gate.** Near a limit the mod refuses new subagents. Running agents finish and `SendMessage` to them still works. It matches the agent-pool usage gate of the workflow this mod was written for. Once a window is used up and the session runs on usage credits, the gate stays open. `/htgr-gate` switches it off, or suspends it until the 5-hour reset.
+- **Spawn gate.** Near a limit the mod refuses new subagents. Running agents finish and `SendMessage` to them still works. It matches the agent-pool usage gate of the workflow this mod was written for. Once a window is used up and the session runs on usage credits, the gate stays open. `/htgr-gate` switches it off, or suspends it until the 5-hour reset, for the session and the sessions it starts, or for all sessions with `all`.
 - **Auto-pause.** At 90% of the 5-hour limit, every session with a running turn stops and schedules its resume for the 5-hour reset, as `/htgr-pause` would.
 - **Auto-resume.** When a rate-limit stop is a real plan cap, the mod waits for the reset and then sends a clearly labeled resume prompt.
 - **Compaction before resume.** If more than 25% of the context window is in use when the limits have reset, the session is compacted first, with instructions that keep the plan, decisions, subagent assignments, commits and the exact next step.
@@ -26,7 +26,15 @@ A pending resume still waits for the plan windows to drop below their gate tiers
 
 ### Switching the gate off
 
-`/htgr-gate off` switches the gate off until `/htgr-gate on`; `/htgr-gate suspend` suspends it until the next 5-hour reset, after which it holds again (so a weekly window still at its gate tier closes it at once). With no argument the command toggles. The switch applies to the session it was typed in only: other sessions keep their own gate, and the switch is dropped when the session ends. While it is off, spawns are not refused, the tier notes still come but tell the model the gate is off, and the status line shows `⚪ Gate off`, or `⏸ Gate suspended until HH:MM`. Switching it off while the gate is closed gives the model one note that subagents may be spawned again; switching it on while a window is at its gate tier closes the gate at once, with the usual note. The switch does not touch auto-pause or the resumes. When usage runs out the mod sets the suspension itself (see Usage credits) but never replaces a manual `off`; `/htgr-gate on` after an automatic suspension keeps the gate on for the rest of that 5-hour period.
+`/htgr-gate off` switches the gate off until `/htgr-gate on`; `/htgr-gate suspend` suspends it until the next 5-hour reset, after which it holds again (so a weekly window still at its gate tier closes it at once). With no argument the command toggles. While it is off, spawns are not refused, the tier notes still come but tell the model the gate is off, and the status line shows `⚪ Gate off`, or `⏸ Gate suspended until HH:MM`. Switching it off while the gate is closed gives the model one note that subagents may be spawned again; switching it on while a window is at its gate tier closes the gate at once, with the usual note. The switch does not touch auto-pause or the resumes. When usage runs out the mod sets the suspension itself (see Usage credits) but never replaces a manual `off`; `/htgr-gate on` after an automatic suspension keeps the gate on for the rest of that 5-hour period.
+
+**Scope.** By default the switch applies to the session it was typed in and to the sessions that session starts, never to the session above it:
+
+- **Sessions it starts.** When a session starts another through the desktop app's session tools (`start_session`, `hand_off_to_session`), the mod adds one line to the new session's brief: `[Hit The Ground Running] parent session: <id>`. The new session's mod reads it from its opening prompt and from then on takes the nearest parent's switch, all the way up the chain, unless it has its own. A parent's change reaches its children at their next spawn check. The status line marks an inherited switch `(inherited)`. A parent's automatic suspension (usage credits) is its own and is not inherited.
+- **Overriding.** `/htgr-gate on` in a child keeps its gate on whatever its parent says, and the sessions it starts follow it; `/htgr-gate off` there replaces the inherited switch with its own.
+- **All sessions.** `/htgr-gate off all`, `suspend all` and `on all` set a switch for every session. A session's own switch and its parents' come first, so a session that typed `/htgr-gate on` keeps its gate. The status line marks it `(all)`.
+
+A session's switch and its parent link are dropped when it ends; `all` stays until switched on (or, suspended, until the 5-hour reset). Sessions started by hand in the app, or by any other route, carry no mark and are not linked.
 
 While the gate is closed the mod answers `{ deny }` to the `Agent` tool and to `agent.spawn` (workflow agents and teammates included). A resumed agent is not a new one and passes. The hooks fail open, as Claude Code hooks do, except that each carries a `.catch` that refuses only while the gate is closed, so a failed check never blocks spawning when usage is low.
 
@@ -111,7 +119,7 @@ If the machine slept through a reset, the resume fires shortly after the session
 | - | - |
 | `/htgr` | Readings, gate state, the pending resume and its re-arm count, the options. |
 | `/htgr-pause [HH:MM \| reset]` | Stops the running turn if there is one and schedules a resume at the local time `HH:MM` (the next time that clock reads) or, with `reset` or no argument, at the next 5-hour reset. Use it to park work deliberately. |
-| `/htgr-gate [on \| off \| suspend]` | Switches this session's agent-pool gate on or off, or suspends it until the next 5-hour reset; no argument toggles it. |
+| `/htgr-gate [on \| off \| suspend] [all]` | Switches the agent-pool gate on or off, or suspends it until the next 5-hour reset, for this session and the sessions it starts; with `all`, for every session. No argument toggles it. |
 | `/htgr-cancel` | Cancels the pending resume. |
 
 ## Not feasible
